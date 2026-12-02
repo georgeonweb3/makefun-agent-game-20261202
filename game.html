@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>SKYSTACK — one-prompt tower stacker</title>
+<style>
+  html,body{margin:0;padding:0;background:#070812;height:100%;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100%}
+  canvas{background:#070812;max-width:100vw;max-height:100vh;touch-action:none}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="540" height="960"></canvas></div>
+<script id="logic">
+// SKYSTACK pure game logic — no DOM, no network. Shared by the page, the
+// node smoke harness, and mirrored by the entry video renderer.
+// Rules: a block slides left-right above the tower. Tap/Space drops it.
+// The part hanging past the block below is trimmed and falls away. A drop
+// within PERFECT_PX of perfect alignment flashes PERFECT and regrows the
+// block a little. A block that misses entirely costs one of 3 lives.
+// Speed rises with height. Score is the tower height.
+"use strict";
+const SKY = (() => {
+  const W = 540, H = 960;
+  const BLOCK_H = 34;
+  const BASE_W = 240;
+  const PERFECT_PX = 7;
+  const REGROW_PX = 10;
+  const MAX_W = 280;
+  const START_LIVES = 3;
+
+  // Small seeded RNG (mulberry32) so demo runs and tests are reproducible.
+  function makeRng(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const PALETTE = ["#00e5ff", "#00ff9d", "#ffe600", "#ff8ac2", "#9dff57", "#7c9cff"];
+
+  function createGame(seed) {
+    const rng = makeRng(seed === undefined ? 20261202 : seed);
+    const state = {
+      rng,
+      tower: [{ x: (W - BASE_W) / 2, w: BASE_W, color: PALETTE[0] }],
+      block: null,        // sliding block {x, w, dir, color}
+      falling: [],        // trimmed slices {x, w, y, vy, color}
+      lives: START_LIVES,
+      height: 0,          // blocks stacked above the base
+      perfects: 0,
+      over: false,
+      flash: 0,           // perfect flash timer (frames)
+      shake: 0,           // miss shake timer (frames)
+      frame: 0,
+      lastEvent: "start", // start | land | perfect | trim | miss | over
+    };
+    spawnBlock(state);
+    return state;
+  }
+
+  function speedFor(height) {
+    return 2.2 + Math.min(6.5, height * 0.32);
+  }
+
+  function spawnBlock(state) {
+    const top = state.tower[state.tower.length - 1];
+    const fromLeft = state.rng() < 0.5;
+    state.block = {
+      x: fromLeft ? -top.w : W,
+      w: top.w,
+      dir: fromLeft ? 1 : -1,
+      color: PALETTE[(state.height + 1) % PALETTE.length],
+    };
+  }
+
+  // Advance the sliding block and falling slices by one frame (60fps units).
+  function step(state) {
+    state.frame += 1;
+    if (state.flash > 0) state.flash -= 1;
+    if (state.shake > 0) state.shake -= 1;
+    for (const s of state.falling) { s.vy += 0.55; s.y += s.vy; s.rot += s.spin; }
+    state.falling = state.falling.filter((s) => s.y < H + 200);
+    if (state.over || !state.block) return state;
+    const b = state.block;
+    b.x += b.dir * speedFor(state.height);
+    if (b.x + b.w > W + 40) { b.x = W + 40 - b.w; b.dir = -1; }
+    if (b.x < -40) { b.x = -40; b.dir = 1; }
+    return state;
+  }
+
+  // Drop the sliding block. Returns the event name.
+  function drop(state) {
+    if (state.over || !state.block) return state.lastEvent;
+    const b = state.block;
+    const top = state.tower[state.tower.length - 1];
+    const left = Math.max(b.x, top.x);
+    const right = Math.min(b.x + b.w, top.x + top.w);
+    const overlap = right - left;
+    const offset = b.x - top.x;
+
+    if (overlap <= 0) {
+      // Full miss: the whole block falls, one life gone.
+      state.falling.push({ x: b.x, w: b.w, y: towerTopY(state), vy: 1, rot: 0, spin: (state.rng() - 0.5) * 0.08, color: b.color });
+      state.lives -= 1;
+      state.shake = 14;
+      state.block = null;
+      if (state.lives <= 0) { state.over = true; state.lastEvent = "over"; }
+      else { state.lastEvent = "miss"; spawnBlock(state); }
+      return state.lastEvent;
+    }
+
+    if (Math.abs(offset) <= PERFECT_PX) {
+      // Perfect: snap to the block below and regrow a little width.
+      const w = Math.min(MAX_W, top.w + REGROW_PX);
+      const x = top.x - (w - top.w) / 2;
+      state.tower.push({ x, w, color: b.color });
+      state.height += 1;
+      state.perfects += 1;
+      state.flash = 16;
+      state.lastEvent = "perfect";
+    } else {
+      // Trim: keep the overlap, the overhang slice tumbles off.
+      if (b.x < left) {
+        state.falling.push({ x: b.x, w: left - b.x, y: towerTopY(state), vy: 0.5, rot: 0, spin: -0.05, color: b.color });
+      }
+      if (b.x + b.w > right) {
+        state.falling.push({ x: right, w: b.x + b.w - right, y: towerTopY(state), vy: 0.5, rot: 0, spin: 0.05, color: b.color });
+      }
+      state.tower.push({ x: left, w: overlap, color: b.color });
+      state.height += 1;
+      state.lastEvent = "trim";
+    }
+    state.block = null;
+    spawnBlock(state);
+    return state.lastEvent;
+  }
+
+  // Y of the tower's top surface in world units (0 = ground, grows upward).
+  function towerTopY(state) {
+    return state.tower.length * BLOCK_H;
+  }
+
+  // Demo autopilot: drop when the block is close to aligned (with a little
+  // seeded wobble so runs look human and sometimes trim).
+  function demoStep(state) {
+    if (state.over || !state.block) return state;
+    const top = state.tower[state.tower.length - 1];
+    const offset = state.block.x - top.x;
+    const wobble = Math.sin(state.frame * 0.011) * 9 + Math.sin(state.frame * 0.043) * 17;
+    if (Math.abs(offset + wobble) <= speedFor(state.height)) drop(state);
+    return step(state);
+  }
+
+  function restart(state) {
+    const fresh = createGame(20261202 + state.frame);
+    state.tower = fresh.tower; state.block = fresh.block; state.falling = [];
+    state.lives = START_LIVES; state.height = 0; state.perfects = 0;
+    state.over = false; state.flash = 0; state.shake = 0; state.lastEvent = "start";
+    return state;
+  }
+
+  return { W, H, BLOCK_H, BASE_W, PERFECT_PX, START_LIVES, PALETTE, createGame, step, drop, demoStep, restart, speedFor, towerTopY };
+})();
+if (typeof module !== "undefined" && module.exports) module.exports = SKY;
+</script>
+<script>
+// SKYSTACK page: canvas rendering + input. ?demo=1 plays itself.
+(function () {
+  const { W, H, BLOCK_H } = SKY;
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const demo = new URLSearchParams(location.search).get("demo") === "1";
+  let state = SKY.createGame(20261202);
+
+  function press() {
+    if (state.over) { SKY.restart(state); return; }
+    SKY.drop(state);
+  }
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "ArrowDown" || e.code === "Enter") { e.preventDefault(); press(); }
+  });
+  canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); press(); });
+
+  function drawBlock(x, yTop, w, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x, yTop, w, BLOCK_H - 3);
+    ctx.fillStyle = "rgba(255,255,255,0.22)";
+    ctx.fillRect(x, yTop, w, 5);
+  }
+
+  function render() {
+    ctx.fillStyle = "#070812";
+    ctx.fillRect(0, 0, W, H);
+    // camera: keep the tower top around 62% down the screen
+    const topY = SKY.towerTopY(state);
+    const camY = Math.max(0, topY - H * 0.38);
+    const shakeX = state.shake ? (Math.random() - 0.5) * state.shake * 0.7 : 0;
+    ctx.save();
+    ctx.translate(shakeX, 0);
+    // tower blocks (world y grows up; screen y = H - (worldY - camY))
+    state.tower.forEach((blk, i) => {
+      const yTop = H - ((i + 1) * BLOCK_H - camY);
+      if (yTop > H || yTop + BLOCK_H < 0) return;
+      drawBlock(blk.x, yTop, blk.w, blk.color);
+    });
+    // falling slices
+    for (const s of state.falling) {
+      const yTop = H - (s.y - camY);
+      ctx.save();
+      ctx.translate(s.x + s.w / 2, yTop + BLOCK_H / 2);
+      ctx.rotate(s.rot);
+      ctx.fillStyle = s.color;
+      ctx.fillRect(-s.w / 2, -BLOCK_H / 2, s.w, BLOCK_H - 3);
+      ctx.restore();
+    }
+    // sliding block
+    if (state.block && !state.over) {
+      const yTop = H - (topY + BLOCK_H - camY);
+      drawBlock(state.block.x, yTop, state.block.w, state.block.color);
+      // guide line down to the tower top
+      ctx.strokeStyle = "rgba(255,255,255,0.14)";
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.moveTo(state.block.x, yTop + BLOCK_H);
+      ctx.lineTo(state.block.x, yTop + BLOCK_H + 40);
+      ctx.moveTo(state.block.x + state.block.w, yTop + BLOCK_H);
+      ctx.lineTo(state.block.x + state.block.w, yTop + BLOCK_H + 40);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+    if (state.flash > 0) {
+      ctx.fillStyle = "rgba(0,255,157," + (state.flash / 16 * 0.16) + ")";
+      ctx.fillRect(0, 0, W, H);
+    }
+    // HUD
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 44px system-ui, sans-serif";
+    ctx.fillText("HEIGHT " + state.height, 24, 64);
+    ctx.fillStyle = "#ff8ac2";
+    ctx.font = "bold 30px system-ui, sans-serif";
+    ctx.fillText("♥".repeat(Math.max(0, state.lives)), 24, 108);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#ffe600";
+    ctx.font = "bold 30px system-ui, sans-serif";
+    ctx.fillText("PERFECT ×" + state.perfects, W - 24, 64);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 40px system-ui, sans-serif";
+    ctx.fillText("SKYSTACK", W / 2, 150);
+    ctx.fillStyle = "#9aa3c7";
+    ctx.font = "20px system-ui, sans-serif";
+    ctx.fillText("tap or Space to drop · trim the overhang", W / 2, 182);
+    if (state.flash > 8) {
+      ctx.fillStyle = "#00ff9d";
+      ctx.font = "bold 54px system-ui, sans-serif";
+      ctx.fillText("PERFECT!", W / 2, 250);
+    }
+    if (state.over) {
+      ctx.fillStyle = "rgba(7,8,18,0.78)";
+      ctx.fillRect(0, H / 2 - 130, W, 260);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 58px system-ui, sans-serif";
+      ctx.fillText("TOWER DOWN", W / 2, H / 2 - 40);
+      ctx.fillStyle = "#ffe600";
+      ctx.font = "bold 44px system-ui, sans-serif";
+      ctx.fillText("HEIGHT " + state.height, W / 2, H / 2 + 24);
+      ctx.fillStyle = "#00ff9d";
+      ctx.font = "bold 28px system-ui, sans-serif";
+      ctx.fillText("TAP TO STACK AGAIN", W / 2, H / 2 + 80);
+    }
+  }
+
+  let last = 0, acc = 0;
+  function loop(ts) {
+    if (!last) last = ts;
+    acc += Math.min(100, ts - last);
+    last = ts;
+    while (acc >= 1000 / 60) {
+      if (demo) SKY.demoStep(state); else SKY.step(state);
+      acc -= 1000 / 60;
+    }
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
